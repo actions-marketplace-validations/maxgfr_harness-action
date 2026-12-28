@@ -12,7 +12,7 @@ import { resolveHarness, permissionProfile, MCP_SERVER, splitArgs } from '../har
 import { resolveEndpoint } from '../harness/providers.mjs';
 import { installSkills, repositorySkillNames } from '../skills.mjs';
 import { buildPrompt, buildFollowupPrompt } from '../prompt.mjs';
-import { git, isRepo, headSha, stripCredentials, restoreCredentials, repoRoot, privateGitDir, snapshotGit } from '../git.mjs';
+import { git, isRepo, headSha, stripCredentials, restoreCredentials, repoRoot, privateGitDir, snapshotTree, snapshotGit } from '../git.mjs';
 import { sandboxDecision, setupSandbox, isInside } from '../sandbox.mjs';
 import { fileURLToPath } from 'node:url';
 
@@ -158,8 +158,8 @@ async function ciStatus(github, ctx, sha) {
 }
 
 /** Throws on what the inputs alone show cannot work. */
-export function validateRun({ adapter, budgetUsd, ...opts }) {
-  adapter.validate?.(opts);
+export function validateRun({ adapter, model, endpoint, budgetUsd }) {
+  adapter.validate?.({ model, endpoint });
   if (adapter.reportsCost === false && budgetUsd > 0) {
     throw new Error(`${adapter.id} does not report cost, so budget_usd cannot be enforced: use max_steps / timeout_minutes, or a harness that reports cost (opencode, pi, openclaw).`);
   }
@@ -214,6 +214,7 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
   const loop = intent === 'ask' && tools === 'read-only' ? { maxIterations: 1, until: '' } : loopSettings(inputs);
   core.info(`Intent: ${intent === 'ask' ? 'answer (read-only, recommendations)' : 'act'} · tools: ${tools}.`);
   const perms = permissionProfile(tools, inputs.allowBash);
+  if (inputs.allowBash.length && perms.bash === 'none') core.info('allow_bash is ignored: this run is read-only.');
   // (decided now: `sandbox: on` on a runner that cannot must fail before anything is posted)
   const isolation = sandboxDecision({ mode: inputs.sandbox, perms, loopUntil: loop.until });
   if (isolation.warn) core.warning(`The agent can run commands, but it runs as the job's own user: ${isolation.reason}. See docs/security.md.`);
@@ -222,7 +223,7 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
   const isPR = ctx.isPR;
   // Mistakes in the inputs are reported now, before a tracking comment is posted and the harness
   // is installed: only what depends on a clone (a skill from `skills`) is left for later.
-  validateRun({ adapter, model, endpoint, budgetUsd: inputs.budgetUsd, harnessConfig: inputs.harnessConfig, jsonSchema: inputs.jsonSchema, failOn: inputs.failOn, loop });
+  validateRun({ adapter, model, endpoint, budgetUsd: inputs.budgetUsd });
 
   const own = ownComments(github);
   const listComments = commentLister(github, ctx);
@@ -306,17 +307,20 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
     let commitMode = inputs.commitMode;
     if (commitMode === 'auto') commitMode = modeInfo.mode === 'tag' ? (isPR ? 'pr-branch' : 'new-branch') : inputs.openPr ? 'new-branch' : 'none';
     if (!perms.edit) commitMode = 'none';
-    // An issue conversation keeps working on the branch it created in an earlier turn.
+    // An issue conversation keeps working on the branch it created in an earlier turn. A question
+    // is answered there too: on the default branch, the agent would not find its own changes.
     let targetBranch = '';
-    if (commitMode === 'new-branch' && savedBranch && !isPR && isRepo(workDir)) {
+    if ((commitMode === 'new-branch' || (commitMode === 'none' && intent === 'ask')) && savedBranch && !isPR && isRepo(workDir)) {
       try {
         git(['fetch', '--no-tags', '--depth', '50', 'origin', `+refs/heads/${savedBranch}:refs/remotes/origin/${savedBranch}`], workDir);
         git(['checkout', '-B', savedBranch, `origin/${savedBranch}`], workDir);
-        commitMode = 'continue-branch';
-        targetBranch = savedBranch;
+        if (commitMode === 'new-branch') {
+          commitMode = 'continue-branch';
+          targetBranch = savedBranch;
+        }
         core.info(`Continuing on ${savedBranch}, the branch of this conversation.`);
       } catch {
-        core.info(`The conversation's branch ${savedBranch} is gone: starting a new one.`);
+        core.info(`The conversation's branch ${savedBranch} is gone: ${commitMode === 'none' ? 'answering from the checkout as it is' : 'starting a new one'}.`);
       }
     }
     if (commitMode === 'pr-branch' && (!pr || pr.isFork)) {
@@ -372,22 +376,18 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
     const mcpToolNames = toolDefinitions(mcpState).map((t) => t.name);
     const mcpServers = { ...(inputs.mcpConfig ?? {}), harness: { command: process.execPath, args: [MCP_SERVER], env: { HARNESS_STATE: stateDir } } };
     const warn = (m) => core.warning(m);
-    const prepared = adapter.prepare({ home, stateDir, workDir, model, endpoint, apiKeyEnv: inputs.apiKeyEnv, perms, mcpServers, mcpToolNames, harnessConfig: inputs.harnessConfig, warn });
+    const prepared = adapter.prepare({ home, stateDir, workDir, model, endpoint, perms, mcpServers, mcpToolNames, harnessConfig: inputs.harnessConfig, warn });
     const reportDir = path.join(stateDir, 'report');
     fs.mkdirSync(path.join(reportDir, 'config'), { recursive: true });
     for (const [name, content] of Object.entries(prepared.files ?? {})) fs.writeFileSync(path.join(reportDir, 'config', name), redactMcpSecrets(content, inputs.mcpConfig));
 
     // --- prompt ---------------------------------------------------------------------------------
     const triggerComment = ctx.eventName === 'pull_request_review_comment' ? { path: ctx.comment?.path, line: ctx.comment?.line, diffHunk: ctx.comment?.diff_hunk } : null;
-    if (thread?.length >= 30_000) {
-      thread = adapterId === 'harn' ? `Read the full conversation in ${path.join(stateDir, 'thread.md')}.` : '(long conversation: read it with the read_thread tool)';
-    }
     const promptArgs = {
       intent,
       targetBranch,
       loop,
       harness: inputs.harness,
-      stateDir,
       mode: modeInfo.mode,
       ctx,
       perms,
@@ -398,7 +398,7 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
       pr,
       prCode,
       changedFiles,
-      thread,
+      thread: thread && thread.length < 30_000 ? thread : thread ? '(long conversation: read it with the read_thread tool)' : null,
       triggerComment,
       isPR: Boolean(pr),
       ciStatus: Boolean(ci),
@@ -417,11 +417,22 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
     // The root of the checkout, decided now, while its git configuration is the one the job
     // started with: Publish uses this one, never what the agent's `.git` would say then.
     const root = repoOk ? repoRoot(workDir) : workDir;
-    removedCredentials = repoOk ? stripCredentials(workDir) : null;
+    removedCredentials = repoOk ? stripCredentials(workDir, { token: inputs.githubToken }) : null;
     credentialsRoot = workDir;
     // Publish compares the working tree through a git directory of its own (the checkout's
     // `.git` is the agent's to write).
     const gitDir = repoOk ? privateGitDir(root, path.join(stateDir, 'git')) : null;
+    // … with the commit, and with the tree as it is now: what is already different from the
+    // commit (files an earlier step wrote, files a sparse checkout leaves out) is not the
+    // agent's work. ('' = not known: Publish then commits nothing.)
+    const baseHead = repoOk ? headSha(workDir) : '';
+    let startTree = null;
+    if (gitDir) {
+      try { startTree = snapshotTree(root, baseHead || 'HEAD', gitDir); } catch (err) {
+        startTree = '';
+        core.warning(`The working tree could not be recorded before the run: changes of the agent will not be published. (${truncate(String(err.stderr || err.message).trim(), 300)})`);
+      }
+    }
 
     // --- the agent's own user -------------------------------------------------------------------
     let sandbox = null;
@@ -432,7 +443,6 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
         sandbox = await core.group('Agent user', () => setupSandbox({
           // what the agent changes, and where the Run step writes
           writable,
-          privateWritable: adapterId === 'harn' ? [prepared.env.HARN_HOME] : [],
           // it adds its results next to the files Prepare wrote, which it cannot replace
           sticky: [stateDir, reportDir],
           readable: [path.dirname(bin).replace(/\/node_modules\/\.bin$/, ''), ACTION_ROOT, process.execPath],
@@ -480,7 +490,8 @@ export async function prepare({ env = process.env, stateDir, toolsDir }) {
       pr,
       ctx: { eventName: ctx.eventName, action: ctx.action, owner: ctx.owner, repo: ctx.repo, number: ctx.number, isPR: Boolean(pr), actor: ctx.actor, actorId: ctx.payload.sender?.id ?? null, runUrl: ctx.runUrl, serverUrl: ctx.serverUrl, sha: ctx.sha, defaultBranch: ctx.defaultBranch, title: ctx.entity?.title ?? '' },
       request: modeInfo.mode === 'tag' ? modeInfo.triggerText : inputs.prompt,
-      baseHead: repoOk ? headSha(workDir) : '',
+      baseHead,
+      startTree,
       branchName: repoOk ? (git(['rev-parse', '--abbrev-ref', 'HEAD'], workDir).trim()) : '',
       removedCredentials,
       repoRoot: root,

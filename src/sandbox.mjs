@@ -68,21 +68,20 @@ export function safePath(pathValue, writable) {
  * Creates the user and gives it what it needs. Any failure undoes what was done and throws.
  * @param {object} p
  * @param {string[]} p.writable  directories the agent writes to (recursively)
- * @param {string[]} [p.privateWritable] private directories the agent must own
  * @param {string[]} p.sticky    directories it may add files to, where it cannot replace the runner's
  * @param {string[]} p.readable  files / directories it must be able to read (recursively)
  * @param {string}   p.home      its home directory (one of `writable`)
  * @param {string}   p.privateDir a directory of the runner's only, for what is needed to undo all this
  * @param {string|null} p.gitSnapshot the manifest written by `snapshotGit`, if there is a checkout
  */
-export function setupSandbox({ writable, privateWritable = [], sticky, readable, home, privateDir, gitSnapshot = null, log = () => {} }) {
+export function setupSandbox({ writable, sticky, readable, home, privateDir, gitSnapshot = null, log = () => {} }) {
   const user = `ha-agent-${crypto.randomBytes(4).toString('hex')}`;
   // A real shell (harnesses run their shell tool with the user's login shell) and a real home;
   // the account has no password, nobody can log in with it.
   const shell = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
   sudo(['useradd', '--system', '--user-group', '--no-create-home', '--home-dir', home, '--shell', shell, user]);
   for (const d of writable) fs.mkdirSync(d, { recursive: true });
-  const sandbox = { user, owner: `${process.getuid()}:${process.getgid()}`, home, shell, writable: [...writable, ...privateWritable], sticky, modes: path.join(privateDir, 'modes'), gitSnapshot };
+  const sandbox = { user, owner: `${process.getuid()}:${process.getgid()}`, home, shell, writable, sticky, modes: path.join(privateDir, 'modes'), gitSnapshot };
   try {
     if (!trySudo(['-u', user, 'true'])) throw new Error(`sudo cannot run commands as ${user}`);
     fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
@@ -99,8 +98,6 @@ export function setupSandbox({ writable, privateWritable = [], sticky, readable,
     for (const p of readable) if (fs.existsSync(p)) sudo(['chmod', '-R', 'o+rX', p]);
     for (const d of sticky) { fs.mkdirSync(d, { recursive: true }); sudo(['chmod', '1777', d]); }
     for (const d of writable) sudo(['chmod', '-R', 'a+rwX', d]);
-    // harn enforces 0700 on HARN_HOME itself. Give it ownership, preserving the private modes.
-    for (const d of privateWritable) sudo(['chown', '-R', '--no-dereference', user, d]);
     log(`Created the system user ${user} for the agent.`);
     return sandbox;
   } catch (err) {
@@ -178,6 +175,7 @@ export function dropLinks(dir) {
  * What to give back, from the list `setupSandbox` recorded: mode → paths. Only a path that is
  * still a plain file or directory is kept: one that is gone, or is now something else (a link),
  * is left alone, since chmod given a link on its command line acts on what the link points to.
+ * The executable bit stays as the agent left it.
  */
 export function modesToRestore(listed) {
   const byMode = new Map();
@@ -189,8 +187,17 @@ export function modesToRestore(listed) {
     let st = null;
     try { st = fs.lstatSync(p); } catch {}
     if (!st || !(st.isFile() || st.isDirectory())) continue;
-    if (!byMode.has(mode)) byMode.set(mode, []);
-    byMode.get(mode).push(p);
+    let back = mode;
+    if (st.isFile()) {
+      // `chmod a+rwX` made a file executable for all if it was for anyone. A bit that is not what
+      // that left is the agent's: giving the old mode back would erase its change before Publish
+      // sees it.
+      const was = Number.parseInt(mode, 8);
+      const executable = Boolean(st.mode & 0o100);
+      if (executable !== Boolean(was & 0o111)) back = (executable ? was | ((was & 0o444) >> 2) : was & ~0o111).toString(8);
+    }
+    if (!byMode.has(back)) byMode.set(back, []);
+    byMode.get(back).push(p);
   }
   return byMode;
 }

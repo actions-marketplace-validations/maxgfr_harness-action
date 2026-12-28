@@ -5,12 +5,24 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # called by bump-harnesses.yml on its branch: a pull request opened with the job token
+  # triggers no workflow, so the bump runs this suite itself before it merges
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Branch or SHA to test (default: the triggering ref)'
+        type: string
+        default: ''
+      attempt:
+        description: 'Tells apart several calls in the same run (session keys, concurrency)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ inputs.ref || github.ref }}-${{ inputs.attempt }}
   cancel-in-progress: true
 
 jobs:
@@ -18,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -31,9 +45,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        harness: [opencode, codex, pi, openclaw, harn]
+        harness: [opencode, codex, pi, openclaw]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -56,17 +72,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        harness: [opencode, codex, pi, openclaw, harn]
+        harness: [opencode, codex, pi, openclaw]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - name: Start the mock LLM
-        env:
-          SCRIPT: ${{ matrix.harness == 'harn' && 'test/e2e/harn-smoke-script.json' || 'test/e2e/smoke-script.json' }}
         run: |
-          nohup node test/mock-llm/server.mjs --port 4010 --script "$SCRIPT" > "$RUNNER_TEMP/mock.log" 2>&1 &
+          nohup node test/mock-llm/server.mjs --port 4010 --script test/e2e/smoke-script.json > "$RUNNER_TEMP/mock.log" 2>&1 &
           sleep 1
       - name: Run harness-action
         id: harness
@@ -82,25 +98,18 @@ jobs:
           skill: echo-check
           tools: read-only
           prompt: Run the echo check.
-          json_schema: ${{ matrix.harness != 'harn' && '{"type":"object","required":["verdict"],"properties":{"verdict":{"type":"string"}}}' || '' }}
+          json_schema: '{"type":"object","required":["verdict"],"properties":{"verdict":{"type":"string"}}}'
           timeout_minutes: '5'
       - name: Check the outputs
         env:
           CONCLUSION: ${{ steps.harness.outputs.conclusion }}
           FINDINGS: ${{ steps.harness.outputs.findings_count }}
-          REPORT: ${{ steps.harness.outputs.report_dir }}
-          HARNESS: ${{ matrix.harness }}
           STRUCTURED: ${{ steps.harness.outputs.structured_output }}
         run: |
           echo "conclusion=$CONCLUSION findings=$FINDINGS structured=$STRUCTURED"
           test "$CONCLUSION" = success
-          if [ "$HARNESS" = harn ]; then
-            grep -q ECHO_DONE "$REPORT/final.md"
-            test "$FINDINGS" = 0
-          else
-            test "$FINDINGS" = 1
-            grep -q '"verdict":"pass"' <<< "$STRUCTURED"
-          fi
+          test "$FINDINGS" = 1
+          echo "$STRUCTURED" | grep -q '"verdict":"pass"'
 
   # Loop mode, then a second run that must resume the conversation through the REAL store:
   # workflow artifacts (default) or the Actions cache.
@@ -113,10 +122,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        harness: [opencode, codex, pi, openclaw, harn]
+        harness: [opencode, codex, pi, openclaw]
         store: [artifact, cache]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -138,7 +149,7 @@ jobs:
           tools: full
           loop_until: test -f DONE.md
           max_iterations: '3'
-          session_key: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.harness }}-${{ matrix.store }}
+          session_key: ci-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.attempt }}-${{ matrix.harness }}-${{ matrix.store }}
           session_store: ${{ matrix.store }}
           on_agent_error: fail
           timeout_minutes: '5'
@@ -154,7 +165,7 @@ jobs:
           api_key_env: MOCK_API_KEY
           prompt: Do you remember what you did?
           tools: read-only
-          session_key: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.harness }}-${{ matrix.store }}
+          session_key: ci-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.attempt }}-${{ matrix.harness }}-${{ matrix.store }}
           session_store: ${{ matrix.store }}
           on_agent_error: fail
           timeout_minutes: '5'

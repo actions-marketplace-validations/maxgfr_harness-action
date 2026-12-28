@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { commitChanges } from '../../src/stages/publish.mjs';
 import crypto from 'node:crypto';
-import { commitViaApi, stripCredentials, restoreCredentials, privateGitDir, snapshotGit, restoreGit, treeChanges } from '../../src/git.mjs';
+import { commitViaApi, stripCredentials, restoreCredentials, privateGitDir, snapshotGit, restoreGit, treeChanges, snapshotTree } from '../../src/git.mjs';
 import { finalBody } from '../../src/publish/render.mjs';
 import { inputs, g, commitAll, makeRepo, runPublish } from './helpers.mjs';
 
@@ -192,6 +192,26 @@ test('what the API cannot commit faithfully is left out or flagged: LFS files, t
   assert.match(reply, /without the executable bit[^\n]*`run\.sh`/);
 });
 
+test('a change of mode alone is not a commit: the API cannot make it, so it is flagged and kept in the patch', async () => {
+  const { repo } = makeRepo();
+  fs.writeFileSync(path.join(repo, 'run.sh'), '#!/bin/sh\n');
+  fs.writeFileSync(path.join(repo, 'edited.sh'), '#!/bin/sh\n');
+  fs.writeFileSync(path.join(repo, 'plain.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  const base = commitAll(repo, 'scripts');
+  fs.chmodSync(path.join(repo, 'run.sh'), 0o755);
+  let done = await commit(repo, base);
+  assert.equal(done.github.calls.commits.length, 0); // it would be an empty commit
+  assert.equal(done.branch, null);
+  assert.match(done.patch, /old mode 100644\nnew mode 100755/);
+  fs.writeFileSync(path.join(repo, 'edited.sh'), '#!/bin/sh\necho hi\n');
+  fs.chmodSync(path.join(repo, 'edited.sh'), 0o755);
+  fs.chmodSync(path.join(repo, 'plain.sh'), 0o644);
+  done = await commit(repo, base);
+  assert.deepEqual(done.github.calls.commits[0].fileChanges.additions.map((a) => a.path), ['edited.sh']);
+  assert.deepEqual(done.branch.executable.sort(), ['edited.sh', 'run.sh']);
+  assert.deepEqual(treeChanges(repo, base).modes.sort(), ['plain.sh', 'run.sh']);
+});
+
 test('.openclaw/skills is part of the repository, the rest of .openclaw is harness state', async () => {
   const { repo, base } = makeRepo();
   fs.mkdirSync(path.join(repo, '.openclaw', 'skills', 'lint'), { recursive: true });
@@ -325,4 +345,168 @@ test('an unchanged tree commits nothing', async () => {
   assert.equal(branch, null);
   assert.equal(github.calls.commits.length, 0);
   assert.equal(patch, '');
+});
+
+/** GitHub's side of a commit, on a real bare repository. `beforeCommit` runs just before the commit is made. */
+function gitHubOn(remote, { beforeCommit = () => {}, commitError = null } = {}) {
+  const ref = (name) => g(remote, 'rev-parse', '--verify', '-q', name);
+  return {
+    post: async (_p, body) => { g(remote, 'update-ref', body.ref, body.sha); return {}; },
+    get: async () => { throw new Error('not expected'); },
+    request: async (method, p) => { if (method === 'DELETE') g(remote, 'update-ref', '-d', p.replace(/^.*\/git\/refs\//, 'refs/')); return null; }, // whatever it points to, like the REST endpoint
+    graphql: async (query, { input }) => {
+      if (/^query/.test(query)) return { repository: { id: 'R_1' } };
+      if (/updateRefs/.test(query)) {
+        assert.equal(input.repositoryId, 'R_1');
+        for (const u of input.refUpdates) {
+          assert.match(u.afterOid, /^0{40}$/);
+          g(remote, 'update-ref', '-d', u.name, u.beforeOid); // git refuses when it points elsewhere
+        }
+        return { updateRefs: {} };
+      }
+      const name = `refs/heads/${input.branch.branchName}`;
+      beforeCommit(name);
+      if (commitError) throw Object.assign(new Error(commitError), { status: 200 });
+      if (ref(name) !== input.expectedHeadOid) throw Object.assign(new Error('GraphQL: Expected branch to point to another commit'), { status: 200 });
+      throw new Error('not expected');
+    },
+  };
+}
+
+test('cleaning up after a failed commit never deletes a branch somebody else moved', async () => {
+  const { tmp, repo, base } = makeRepo();
+  const remote = path.join(tmp, 'remote.git');
+  g(tmp, 'clone', '-q', '--bare', repo, remote);
+  const branches = () => g(remote, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/harness/').split('\n').filter(Boolean);
+  fs.writeFileSync(path.join(repo, 'x.txt'), 'x\n');
+
+  // another writer pushes to the new branch before the commit is made
+  let theirs = '';
+  const race = gitHubOn(remote, { beforeCommit: (name) => { theirs = g(remote, 'commit-tree', `${base}^{tree}`, '-p', base, '-m', 'their work'); g(remote, 'update-ref', name, theirs); } });
+  await assert.rejects(commit(repo, base, { github: race }), /Expected branch/);
+  assert.equal(branches().length, 1);
+  assert.equal(branches()[0].split(' ')[1], theirs);
+  g(remote, 'update-ref', '-d', branches()[0].split(' ')[0]);
+
+  // nobody touched it: the empty branch goes
+  await assert.rejects(commit(repo, base, { github: gitHubOn(remote, { commitError: 'GraphQL: refused' }) }), /refused/);
+  assert.deepEqual(branches(), []);
+});
+
+test('changes since a snapshot: untouched differences are left out, a path in the way is not put back', () => {
+  const { tmp, repo } = makeRepo();
+  for (const f of ['one.txt', 'two.txt', 'dir/inner.txt', 'deleted.txt']) { fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true }); fs.writeFileSync(path.join(repo, f), `${f}\n`); }
+  const base = commitAll(repo, 'files');
+  const gitDir = privateGitDir(repo, path.join(tmp, 'private'));
+  const names = (start) => { const c = treeChanges(repo, base, { gitDir, start }); return { additions: c.additions.sort(), deletions: c.deletions.sort(), modes: c.modes }; };
+  // before the run: one.txt became a directory, dir/ is gone, so is deleted.txt
+  fs.rmSync(path.join(repo, 'one.txt'));
+  fs.mkdirSync(path.join(repo, 'one.txt'));
+  fs.writeFileSync(path.join(repo, 'one.txt', 'earlier.txt'), 'e\n');
+  fs.rmSync(path.join(repo, 'dir'), { recursive: true });
+  fs.rmSync(path.join(repo, 'deleted.txt'));
+  const start = snapshotTree(repo, base, gitDir);
+  assert.deepEqual(names(start), { additions: [], deletions: [], modes: [] });
+  // the run: a file in the directory, a file where the other directory was, one written back as it was
+  fs.writeFileSync(path.join(repo, 'one.txt', 'new.txt'), 'n\n');
+  fs.writeFileSync(path.join(repo, 'dir'), 'a file now\n');
+  fs.writeFileSync(path.join(repo, 'deleted.txt'), 'deleted.txt\n');
+  assert.deepEqual(names(start), { additions: ['dir', 'one.txt/new.txt'], deletions: ['dir/inner.txt', 'one.txt'], modes: [] });
+  // without a snapshot, everything that differs from the commit
+  assert.ok(names(null).additions.includes('one.txt/earlier.txt'));
+});
+
+test('an edited script that lost its executable bit is committed, and the loss reported', async () => {
+  const { repo } = makeRepo();
+  fs.writeFileSync(path.join(repo, 'run.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  const base = commitAll(repo, 'script');
+  fs.writeFileSync(path.join(repo, 'run.sh'), '#!/bin/sh\necho edited\n');
+  fs.chmodSync(path.join(repo, 'run.sh'), 0o644);
+  const { branch, github } = await commit(repo, base);
+  assert.deepEqual(github.calls.commits[0].fileChanges.additions.map((a) => a.path), ['run.sh']);
+  assert.deepEqual(branch.modes, ['run.sh']);
+  assert.match(finalBody({ harness: 'pi', model: 'm', runUrl: 'u', status: 'success', finalText: 'ok', branch }), /Mode change not committed[^\n]*`run\.sh`/);
+});
+
+test('only the HTTP headers leave a git configuration, and they come back as they were', () => {
+  const { tmp, repo } = makeRepo();
+  const included = path.join(tmp, 'job.config');
+  const nested = path.join(tmp, 'nested.config');
+  const auth = 'AUTHORIZATION: basic c2VjcmV0';
+  fs.writeFileSync(included, `# kept\n[diff]\n\talgorithm = histogram\n[http "https://github.com/"]\n\textraHeader = "X-Project: demo \\"1\\""\n\textraheader = ${auth}\n\tsslVerify = true\n[include]\n\tpath = nested.config\n`, { mode: 0o644 });
+  fs.writeFileSync(nested, `[http "https://Git.example.com/Team/"]\n\textraheader = Authorization: Bearer b3RoZXI\n[http]\n\textraheader = X-Everywhere: yes`, { mode: 0o644 });
+  g(repo, 'config', `includeIf.gitdir:${repo}/.git.path`, included);
+  const headers = (file, url) => g(repo, 'config', '--file', file, '--get-all', `http.${url}.extraheader`).split('\n');
+
+  const removed = stripCredentials(repo, { token: 'ghs_newtoken' });
+  const during = fs.readFileSync(included, 'utf8') + fs.readFileSync(nested, 'utf8');
+  assert.doesNotMatch(during, /c2VjcmV0|b3RoZXI|extraheader/i);
+  assert.match(during, /# kept[\s\S]*algorithm = histogram[\s\S]*sslVerify = true/);
+  // what waits for Publish says nothing to the agent
+  assert.doesNotMatch(JSON.stringify(removed), /c2VjcmV0|b3RoZXI|X-Project|newtoken/);
+
+  restoreCredentials(repo, JSON.parse(JSON.stringify(removed)), 'ghs_newtoken');
+  assert.equal(g(repo, 'config', 'diff.algorithm'), 'histogram');
+  assert.deepEqual(headers(included, 'https://github.com/'), ['X-Project: demo "1"', `AUTHORIZATION: basic ${Buffer.from('x-access-token:ghs_newtoken').toString('base64')}`]);
+  assert.equal(g(repo, 'config', '--file', included, 'http.https://github.com/.sslVerify'), 'true');
+  // the token of the job is for GitHub only
+  assert.deepEqual(headers(nested, 'https://Git.example.com/Team/'), ['Authorization: Bearer b3RoZXI']);
+  assert.equal(g(repo, 'config', '--file', nested, 'http.extraheader'), 'X-Everywhere: yes');
+  assert.equal(fs.statSync(included).mode & 0o777, 0o600); // it holds the token now
+  assert.equal(fs.statSync(nested).mode & 0o777, 0o644);
+
+  // again and again: nothing piles up
+  const before = fs.readFileSync(included, 'utf8');
+  restoreCredentials(repo, stripCredentials(repo, { token: 'ghs_newtoken' }), 'ghs_newtoken');
+  assert.equal(fs.readFileSync(included, 'utf8'), before);
+
+  // a link the agent left in place of the file, dangling or not, receives nothing
+  const again = stripCredentials(repo, { token: 'ghs_newtoken' });
+  fs.rmSync(included);
+  fs.symlinkSync(path.join(tmp, 'elsewhere'), included);
+  restoreCredentials(repo, again, 'ghs_newtoken');
+  assert.ok(!fs.existsSync(path.join(tmp, 'elsewhere')));
+});
+
+test('a title cut in the middle of an emoji does not lose the commit', async () => {
+  const { repo, base } = makeRepo();
+  fs.writeFileSync(path.join(repo, 'x.txt'), 'x\n');
+  const title = `${'a'.repeat(119)}🚀 ship it`;
+  const { branch, github } = await commit(repo, base, { context: { request: `@harness ${'b'.repeat(67)}🚀 go`, ctx: { ...contextFor(base).ctx, title } } });
+  assert.equal(github.calls.commits.length, 1);
+  assert.equal(new URL(branch.prUrl).searchParams.get('title').slice(0, 120), `${'a'.repeat(119)}…`);
+  assert.equal(github.calls.commits[0].message.headline, `pi: ${'b'.repeat(67)}…`); // 72 characters, but for half an emoji
+});
+
+test('a file is committed as git stores it: line endings and encoding follow .gitattributes', async () => {
+  const { repo } = makeRepo();
+  fs.writeFileSync(path.join(repo, '.gitattributes'), '*.bat text eol=crlf\n*.txt text working-tree-encoding=UTF-16LE\n*.png -text\n');
+  fs.writeFileSync(path.join(repo, 'build.bat'), 'echo one\r\n');
+  fs.writeFileSync(path.join(repo, 'notes.txt'), Buffer.from('café\n', 'utf16le'));
+  const base = commitAll(repo, 'files');
+  assert.equal(g(repo, 'cat-file', 'blob', `${base}:build.bat`), 'echo one'); // stored with LF
+  fs.writeFileSync(path.join(repo, 'build.bat'), 'echo one\r\necho two\r\n');
+  fs.writeFileSync(path.join(repo, 'notes.txt'), Buffer.from('café noir\n', 'utf16le'));
+  const bytes = Buffer.from([0x89, 0x50, 0x0d, 0x0a, 0x00, 0xff]);
+  fs.writeFileSync(path.join(repo, 'logo.png'), bytes);
+  for (const gitDir of [undefined, privateGitDir(repo, path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ha-private-')), 'git'))]) {
+    const { github } = await commit(repo, base, { context: gitDir ? { gitDir, repoRoot: repo } : {} });
+    const sent = Object.fromEntries(github.calls.commits[0].fileChanges.additions.map((a) => [a.path, a]));
+    assert.equal(decode(sent['build.bat']), 'echo one\necho two\n');
+    assert.equal(decode(sent['notes.txt']), 'café noir\n');
+    assert.deepEqual(Buffer.from(sent['logo.png'].contents, 'base64'), bytes);
+  }
+});
+
+test('changes.patch gives back a file that is not UTF-8', async () => {
+  const { repo, base } = makeRepo();
+  const latin1 = Buffer.from('café\n', 'latin1');
+  fs.writeFileSync(path.join(repo, 'latin1.txt'), latin1);
+  fs.writeFileSync(path.join(repo, 'utf8.txt'), '日本 🚀\n');
+  const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-report-'));
+  await commitChanges({ github: fakeGitHub(), inputs: inputs(), context: contextFor(base, { commitMode: 'none' }), workDir: repo, reportDir });
+  for (const f of ['latin1.txt', 'utf8.txt']) fs.rmSync(path.join(repo, f));
+  g(repo, 'apply', path.join(reportDir, 'changes.patch'));
+  assert.deepEqual(fs.readFileSync(path.join(repo, 'latin1.txt')), latin1);
+  assert.equal(fs.readFileSync(path.join(repo, 'utf8.txt'), 'utf8'), '日本 🚀\n');
 });

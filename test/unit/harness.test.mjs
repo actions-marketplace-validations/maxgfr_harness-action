@@ -7,13 +7,14 @@ import http from 'node:http';
 import { createClient } from '../../src/github/api.mjs';
 import { runHarness, describe } from '../../src/runner.mjs';
 import { capture } from '../../src/harness/exec.mjs';
+import { runCheck } from '../../src/stages/run.mjs';
 import { lockFile, manifestOf } from '../../src/harness/install.mjs';
 import { sandboxDecision, dropLinks, takeEnv, safePath, modesToRestore } from '../../src/sandbox.mjs';
 import { readRegular } from '../../src/util.mjs';
 import { collect } from '../../src/contract.mjs';
 import { buildConfig as opencodeConfig } from '../../src/harness/opencode.mjs';
 import { fileURLToPath } from 'node:url';
-import { getAdapter, createAccumulator, permissionProfile, splitArgs } from '../../src/harness/index.mjs';
+import { getAdapter, createAccumulator, permissionProfile, splitArgs, HARNESS_IDS } from '../../src/harness/index.mjs';
 import { buildConfig as codexConfig, withUserToml } from '../../src/harness/codex.mjs';
 import { readInputs } from '../../src/inputs.mjs';
 import { toolList } from '../../src/harness/pi.mjs';
@@ -28,9 +29,8 @@ function replay(id, file) {
   const adapter = getAdapter(id);
   const acc = createAccumulator();
   const text = fs.readFileSync(path.join(FIX, file), 'utf8');
-  const state = {};
   const events = adapter.streaming
-    ? text.split('\n').filter(Boolean).flatMap((l) => adapter.parse(JSON.parse(l), state))
+    ? text.split('\n').filter(Boolean).flatMap((l) => adapter.parse(JSON.parse(l)))
     : adapter.parseAll(text);
   for (const ev of events) acc.push(ev);
   return { acc, events };
@@ -65,6 +65,9 @@ test('codex transient reconnect errors are warnings, turn.failed is the error', 
 
 test('permission profiles', () => {
   assert.deepEqual(permissionProfile('read-only'), { level: 'read-only', edit: false, bash: 'none', allowBash: [], web: false });
+  // allow_bash is for `edit`: a pattern such as `npm test*` runs code that can write anywhere
+  assert.deepEqual(permissionProfile('read-only', ['npm test*']), permissionProfile('read-only'));
+  assert.equal(permissionProfile('edit', ['npm test*']).bash, 'allowlist');
   assert.equal(permissionProfile('edit', ['npm test*']).bash, 'allowlist');
   assert.equal(permissionProfile('full').bash, 'all');
 });
@@ -153,10 +156,9 @@ test('mistakes the inputs alone show are reported before anything is posted or i
   v('pi', { skill: 'remote-one', skills: 'acme/skills' })(); // known only after the clone
 });
 
-test('every pinned npm harness version has a lockfile of its whole dependency tree', () => {
+test('every pinned harness version has a lockfile of its whole dependency tree', () => {
   const versions = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'harness', 'versions.json'), 'utf8'));
   for (const [id, meta] of Object.entries(versions)) {
-    if (id === 'harn') continue; // release binary with pinned SHA-256
     const file = lockFile(id, meta.version);
     assert.ok(fs.existsSync(file), `${file} is missing: run node scripts/bump-harnesses.mjs --lock`);
     const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -228,6 +230,26 @@ test('modes are given back only to paths that are still plain files or directori
   const listed = [`600 ${file}`, `755 ${sub}`, `644 ${now}`, `644 ${path.join(dir, 'gone.txt')}`].join('\0') + '\0';
   const byMode = modesToRestore(listed);
   assert.deepEqual(Object.fromEntries([...byMode].map(([m, ps]) => [m, ps])), { 600: [file], 755: [sub] });
+});
+
+test('the executable bit stays as the agent left it when the modes are given back', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-modes-x-'));
+  // name: mode before the run → mode the run leaves (`a+rwX` first) → mode given back
+  const cases = {
+    'script.sh': [0o755, 0o777, '755'], // untouched
+    'plain.txt': [0o644, 0o666, '644'],
+    'private.sh': [0o700, 0o777, '700'],
+    'lost.sh': [0o755, 0o666, '644'], // chmod -x
+    'gained.sh': [0o644, 0o777, '755'], // chmod +x
+    'gained-private.sh': [0o600, 0o777, '700'],
+  };
+  const listed = Object.entries(cases).map(([name, [before, after]]) => {
+    fs.writeFileSync(path.join(dir, name), '');
+    fs.chmodSync(path.join(dir, name), after);
+    return `${before.toString(8)} ${path.join(dir, name)}\0`;
+  }).join('');
+  const back = Object.fromEntries([...modesToRestore(listed)].flatMap(([mode, files]) => files.map((f) => [path.basename(f), mode])));
+  assert.deepEqual(back, Object.fromEntries(Object.entries(cases).map(([name, [, , mode]]) => [name, mode])));
 });
 
 test('pi tool list keeps MCP tools', () => {
@@ -396,4 +418,48 @@ test('MCP header and env values are redacted from the configs kept in the report
 
 test('splitArgs honours quotes', () => {
   assert.deepEqual(splitArgs(`--a 1 --b "two words" --c ''`), ['--a', '1', '--b', 'two words', '--c', '']);
+});
+
+test('runner: a harness that exits 0 without an answer or a tool call did nothing: an error', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-runner-empty-'));
+  const run = (id, lines) => runHarness({ adapter: getAdapter(id), bin: process.execPath, args: ['-e', lines.map((l) => `console.log(${JSON.stringify(JSON.stringify(l))})`).join(';')], stdin: null, cwd: tmp, env: process.env, executionFile: path.join(tmp, `${id}.jsonl`), limits: { maxSteps: 50, timeoutMinutes: 1, budgetUsd: 0 }, log: () => {} });
+  for (const id of HARNESS_IDS) {
+    const r = await run(id, []);
+    assert.equal(r.status, 'error', id);
+    assert.match(r.acc.errors.at(-1), new RegExp(`^${id} exited with code 0, without an answer`));
+  }
+  // a turn that says nothing is not an answer either
+  assert.equal((await run('codex', [{ type: 'thread.started', thread_id: 't' }, { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 0 } }])).status, 'error');
+  assert.equal((await run('openclaw', [{ payloads: [], meta: {} }])).status, 'error');
+  // a run whose result is what its tools did is a success without a last message
+  assert.equal((await run('pi', [{ type: 'tool_execution_start', toolName: 'mcp__harness__submit_structured_output', args: {} }])).status, 'success');
+});
+
+test('the allow_bash check of the e2e workflow needs a refusal, not only the absence of a result', async () => {
+  const { shellCalls, missingEvidence } = await import('../e2e/check-allow-bash.mjs');
+  const call = (command, result) => [{ t: 'tool', name: 'bash', input: { command } }, { t: 'tool_result', name: 'bash', output: '', error: null, ...result }];
+  const check = (...calls) => missingEvidence(shellCalls(calls.flat().map((e) => JSON.stringify(e)).join('\n')), 'runner-1');
+  const echo = call('echo allowed > A.txt');
+  assert.deepEqual(check(echo, call('hostname > DENIED.txt', { error: 'denied by a rule' })), []);
+  assert.match(check(echo).join(), /never tried/);
+  assert.match(check(echo, call('hostname > DENIED.txt')).join(), /not allowed ran/);
+  assert.match(check(echo, call('hostname', { error: 'x' }), call('uname -n', { output: 'runner-1\n' })).join(), /has the hostname/);
+  assert.match(check(call('hostname', { error: 'denied' })).join(), /no allowed echo/);
+});
+
+test('a character cut between two reads of the output of a helper is kept (a saved conversation)', async () => {
+  // "é" is two bytes: they arrive apart, as they do at the edge of a pipe buffer
+  const script = `const b = Buffer.from('{"text":"é"}'); const at = b.indexOf(0xc3) + 1; process.stdout.write(b.subarray(0, at)); setTimeout(() => process.stdout.write(b.subarray(at)), 200);`;
+  assert.equal((await capture(process.execPath, ['-e', script], { env: process.env, cwd: process.cwd() })).stdout, '{"text":"é"}');
+  // … and in the output of the completion check, which the agent reads
+  assert.equal((await runCheck(`printf 'caf\\303'; sleep 0.2; printf '\\251'`, { env: process.env, cwd: process.cwd() })).output, 'café');
+});
+
+test('runner: the timeout stops what the harness started too', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-runner-timeout-'));
+  // (an MCP server or a tool that keeps the output open: the run would wait for it)
+  const script = "require('node:child_process').spawn('sleep', ['8'], { stdio: 'inherit' }); setTimeout(() => {}, 8000);";
+  const result = await runHarness({ adapter: getAdapter('opencode'), bin: process.execPath, args: ['-e', script], stdin: null, cwd: tmp, env: process.env, executionFile: path.join(tmp, 'exec.jsonl'), limits: { maxSteps: 50, timeoutMinutes: 0.01, budgetUsd: 0 }, log: () => {} });
+  assert.equal(result.status, 'timeout');
+  assert.ok(result.durationMs < 5000, `took ${result.durationMs} ms`);
 });

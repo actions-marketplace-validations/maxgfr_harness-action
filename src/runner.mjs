@@ -60,14 +60,17 @@ export function runHarness({ adapter, bin, args, stdin, cwd, env, executionFile,
     const rawGuard = showFullOutput ? crypto.randomBytes(16).toString('hex') : null;
     if (rawGuard) log(`::stop-commands::${rawGuard}`);
 
-    const child = spawn(bin, args, { cwd, env, stdio: [adapter.stdinMode ?? 'pipe', 'pipe', 'pipe'] });
+    // Its own process group: a limit must stop what the harness started too (an MCP server, a
+    // tool). One that keeps the output open would hold this promise after the harness is gone.
+    const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const signalAll = (signal) => { try { process.kill(-child.pid, signal); } catch { child.kill(signal); } };
 
     const kill = (reason) => {
       if (killedReason) return;
       killedReason = reason;
       log(`⛔ stopping the harness: ${reason}`);
-      child.kill('SIGTERM');
-      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 10_000).unref();
+      signalAll('SIGTERM');
+      setTimeout(() => signalAll('SIGKILL'), 10_000).unref();
     };
 
     const emit = (ev) => {
@@ -83,7 +86,6 @@ export function runHarness({ adapter, bin, args, stdin, cwd, env, executionFile,
     };
 
     let stdoutAll = '';
-    const parseState = {}; // per process, including each iteration of a resumed session
     const lines = lineSplitter((line) => {
       if (raw) fs.writeSync(raw, line + '\n');
       if (showFullOutput) log(line);
@@ -92,7 +94,7 @@ export function runHarness({ adapter, bin, args, stdin, cwd, env, executionFile,
       let obj;
       try { obj = JSON.parse(line); } catch { return; }
       let events;
-      try { events = adapter.parse(obj, parseState); } catch { return; } // an event of a shape the adapter does not know
+      try { events = adapter.parse(obj); } catch { return; } // an event of a shape the adapter does not know
       for (const ev of events) emit(ev);
     });
 
@@ -108,8 +110,8 @@ export function runHarness({ adapter, bin, args, stdin, cwd, env, executionFile,
     // A harness that exits before it has read its prompt closes the pipe under us (EPIPE). The
     // exit code and stderr say what happened; an unhandled stream error would kill this process
     // before it can report them.
-    child.stdin?.on('error', () => {});
-    child.stdin?.end(stdin ?? undefined);
+    child.stdin.on('error', () => {});
+    if (stdin != null) child.stdin.end(stdin); else child.stdin.end();
 
     const timer = setTimeout(() => kill(`timeout after ${limits.timeoutMinutes} min (timeout_minutes)`), limits.timeoutMinutes * 60_000);
     timer.unref();
@@ -139,6 +141,9 @@ export function runHarness({ adapter, bin, args, stdin, cwd, env, executionFile,
       const benignExit = exitCode !== 0 && !signal && !killedReason && adapter.streaming && finishedTurn && !acc.errors.length;
       if (benignExit) emit({ t: 'warning', message: `${exitDetail} after finishing its turn; the result is kept` });
       else if (exitCode !== 0 && !acc.errors.length && !killedReason) emit({ t: 'error', message: exitDetail });
+      // Nothing at all came out of it: no answer and no tool call is not a finished task. (Tool
+      // calls without a last message are: the result may be what they did.)
+      else if (exitCode === 0 && !acc.finalText && !acc.tools && !acc.errors.length && !killedReason) emit({ t: 'error', message: `${exitDetail}, without an answer or a tool call` });
       // A provider error the harness recovered from (a retry that produced an answer) is not fatal.
       const fatalError = lastErrorIndex > lastTextIndex;
       let status = 'success';
